@@ -1,0 +1,14 @@
+listen_addr = "127.0.0.1:8787"
+timeout_secs = 90
+default_cooldown_secs = 60
+
+[[providers]]
+name = "inferway"
+base_url = "https://api.inferway.ai/v1"
+key_file = "api-keys/inferway-key.txt"
+allow_multi_key = false
+
+[models]
+"qwen4-uncensored" = [
+  { provider = "inferway", model_id = "qwen/qwen4-35b-a3b-uncensored" },
+]

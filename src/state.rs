@@ -1,0 +1,221 @@
+use crate::config::{load_keys, Config, ProviderConfig};
+use serde::Serialize;
+use std::path::Path;
+use std::sync::RwLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyStatus {
+    Active,
+    Paused { reset_at_unix: u64, reason: String },
+    Disabled { reason: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct KeySlot {
+    pub id: String,
+    pub secret: String,
+    pub status: KeyStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderState {
+    pub config: ProviderConfig,
+    pub keys: Vec<KeySlot>,
+}
+
+pub struct AppState {
+    pub config: Config,
+    pub providers: RwLock<Vec<ProviderState>>,
+    pub client: reqwest::Client,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusResponse {
+    pub providers: Vec<ProviderStatusView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProviderStatusView {
+    pub name: String,
+    pub allow_multi_key: bool,
+    pub keys: Vec<KeyStatusView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct KeyStatusView {
+    pub id: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_at_unix: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl AppState {
+    pub fn new(config: Config) -> Result<Self, String> {
+        let mut providers = Vec::with_capacity(config.providers.len());
+        for p in &config.providers {
+            let secrets = load_keys(Path::new(&p.key_file))?;
+            let keys = secrets
+                .into_iter()
+                .enumerate()
+                .map(|(idx, secret)| KeySlot {
+                    id: format!("key-{}", idx + 1),
+                    secret,
+                    status: KeyStatus::Active,
+                })
+                .collect();
+            providers.push(ProviderState {
+                config: p.clone(),
+                keys,
+            });
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(config.timeout_secs))
+            .build()
+            .map_err(|e| format!("failed to build http client: {}", e))?;
+
+        Ok(Self {
+            config,
+            providers: RwLock::new(providers),
+            client,
+        })
+    }
+
+    pub fn provider_index(&self, name: &str) -> Option<usize> {
+        let guard = self.providers.read().ok()?;
+        guard.iter().position(|p| p.config.name == name)
+    }
+
+    pub fn active_keys_for_provider(&self, provider_idx: usize) -> Vec<(usize, String)> {
+        let now = now_unix();
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        let Some(provider) = guard.get_mut(provider_idx) else {
+            return Vec::new();
+        };
+
+        let limit = if provider.config.allow_multi_key {
+            provider.keys.len()
+        } else {
+            provider.keys.len().min(1)
+        };
+
+        let mut out = Vec::new();
+        for (idx, slot) in provider.keys.iter_mut().take(limit).enumerate() {
+            if let KeyStatus::Paused { reset_at_unix, .. } = slot.status {
+                if now >= reset_at_unix {
+                    slot.status = KeyStatus::Active;
+                }
+            }
+            if slot.status == KeyStatus::Active {
+                out.push((idx, slot.secret.clone()));
+            }
+        }
+        out
+    }
+
+    pub fn mark_paused(
+        &self,
+        provider_idx: usize,
+        key_idx: usize,
+        reset_at_unix: u64,
+        reason: &str,
+    ) {
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        if let Some(slot) = guard
+            .get_mut(provider_idx)
+            .and_then(|p| p.keys.get_mut(key_idx))
+        {
+            slot.status = KeyStatus::Paused {
+                reset_at_unix,
+                reason: reason.to_string(),
+            };
+        }
+    }
+
+    pub fn mark_disabled(&self, provider_idx: usize, key_idx: usize, reason: &str) {
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        if let Some(slot) = guard
+            .get_mut(provider_idx)
+            .and_then(|p| p.keys.get_mut(key_idx))
+        {
+            slot.status = KeyStatus::Disabled {
+                reason: reason.to_string(),
+            };
+        }
+    }
+
+    pub fn next_reset_unix(&self) -> Option<u64> {
+        let now = now_unix();
+        let guard = self.providers.read().expect("state lock poisoned");
+        guard
+            .iter()
+            .flat_map(|p| p.keys.iter())
+            .filter_map(|k| match k.status {
+                KeyStatus::Paused { reset_at_unix, .. } if reset_at_unix > now => {
+                    Some(reset_at_unix)
+                }
+                _ => None,
+            })
+            .min()
+    }
+
+    pub fn status_snapshot(&self) -> StatusResponse {
+        let now = now_unix();
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        let providers = guard
+            .iter_mut()
+            .map(|p| {
+                let keys = p
+                    .keys
+                    .iter_mut()
+                    .map(|k| {
+                        if let KeyStatus::Paused { reset_at_unix, .. } = k.status {
+                            if now >= reset_at_unix {
+                                k.status = KeyStatus::Active;
+                            }
+                        }
+                        match &k.status {
+                            KeyStatus::Active => KeyStatusView {
+                                id: k.id.clone(),
+                                status: "active".to_string(),
+                                reset_at_unix: None,
+                                reason: None,
+                            },
+                            KeyStatus::Paused {
+                                reset_at_unix,
+                                reason,
+                            } => KeyStatusView {
+                                id: k.id.clone(),
+                                status: "paused".to_string(),
+                                reset_at_unix: Some(*reset_at_unix),
+                                reason: Some(reason.clone()),
+                            },
+                            KeyStatus::Disabled { reason } => KeyStatusView {
+                                id: k.id.clone(),
+                                status: "disabled".to_string(),
+                                reset_at_unix: None,
+                                reason: Some(reason.clone()),
+                            },
+                        }
+                    })
+                    .collect();
+                ProviderStatusView {
+                    name: p.config.name.clone(),
+                    allow_multi_key: p.config.allow_multi_key,
+                    keys,
+                }
+            })
+            .collect();
+        StatusResponse { providers }
+    }
+}

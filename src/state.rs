@@ -80,7 +80,8 @@ impl AppState {
         }
 
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_secs))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(config.timeout_secs))
             .build()
             .map_err(|e| format!("failed to build http client: {}", e))?;
 

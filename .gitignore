@@ -1,0 +1,4 @@
+/target/
+api-keys/
+.DS_Store
+opencode.json

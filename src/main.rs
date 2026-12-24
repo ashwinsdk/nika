@@ -100,9 +100,16 @@ async fn run_status() {
                     let oks = k.get("successes").and_then(|v| v.as_u64()).unwrap_or(0);
                     let errs = k.get("errors").and_then(|v| v.as_u64()).unwrap_or(0);
                     let toks = k.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let quota = match k.get("used_percent").and_then(|v| v.as_f64()) {
-                        Some(pct) => format!("quota={:.1}%", pct),
-                        None => "quota=unknown".to_string(),
+                    let quota = match (
+                        k.get("used_percent").and_then(|v| v.as_f64()),
+                        k.get("daily_quota_used").and_then(|v| v.as_u64()),
+                        k.get("daily_quota_limit").and_then(|v| v.as_u64()),
+                    ) {
+                        (Some(pct), Some(used), Some(limit)) => {
+                            format!("quota={:.1}% ({}/{})", pct, used, limit)
+                        }
+                        (Some(pct), _, _) => format!("quota={:.1}%", pct),
+                        _ => "quota=unknown".to_string(),
                     };
                     let rate = match (
                         k.get("rate_limit").and_then(|v| v.as_u64()),

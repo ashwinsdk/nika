@@ -163,6 +163,7 @@ async fn models_returns_only_mapped_names() {
         listen_addr: "127.0.0.1:0".to_string(),
         timeout_secs: 5,
         default_cooldown_secs: 30,
+        state_file: None,
         providers: vec![ProviderConfig {
             name: "p1".to_string(),
             base_url: u1,
@@ -212,6 +213,7 @@ async fn rate_limit_429_and_402_pause_and_rotate_and_429_when_all_paused() {
         listen_addr: "127.0.0.1:0".to_string(),
         timeout_secs: 5,
         default_cooldown_secs: 30,
+        state_file: None,
         providers: vec![ProviderConfig {
             name: "p1".to_string(),
             base_url: u1,
@@ -265,6 +267,7 @@ async fn bad_key_401_disables_and_rotates() {
         listen_addr: "127.0.0.1:0".to_string(),
         timeout_secs: 5,
         default_cooldown_secs: 30,
+        state_file: None,
         providers: vec![ProviderConfig {
             name: "p1".to_string(),
             base_url: u1,
@@ -318,6 +321,7 @@ async fn forbidden_403_rotates_only_on_key_or_quota() {
         listen_addr: "127.0.0.1:0".to_string(),
         timeout_secs: 5,
         default_cooldown_secs: 30,
+        state_file: None,
         providers: vec![ProviderConfig {
             name: "p1".to_string(),
             base_url: u1,
@@ -360,6 +364,7 @@ async fn bad_request_400_does_not_rotate() {
         listen_addr: "127.0.0.1:0".to_string(),
         timeout_secs: 5,
         default_cooldown_secs: 30,
+        state_file: None,
         providers: vec![ProviderConfig {
             name: "p1".to_string(),
             base_url: u1,
@@ -415,6 +420,7 @@ async fn timeout_and_5xx_fall_back_to_next_site_without_pausing_key() {
         listen_addr: "127.0.0.1:0".to_string(),
         timeout_secs: 1,
         default_cooldown_secs: 30,
+        state_file: None,
         providers: vec![
             ProviderConfig {
                 name: "p1".to_string(),
@@ -487,6 +493,7 @@ async fn streaming_rotates_before_first_byte() {
         listen_addr: "127.0.0.1:0".to_string(),
         timeout_secs: 5,
         default_cooldown_secs: 30,
+        state_file: None,
         providers: vec![ProviderConfig {
             name: "p1".to_string(),
             base_url: u1,
@@ -544,6 +551,7 @@ async fn disallow_multi_key_skips_second_key_on_same_site() {
         listen_addr: "127.0.0.1:0".to_string(),
         timeout_secs: 5,
         default_cooldown_secs: 30,
+        state_file: None,
         providers: vec![
             ProviderConfig {
                 name: "p1".to_string(),
@@ -606,6 +614,7 @@ async fn status_tracks_usage_and_reload_loads_new_keys() {
         listen_addr: "127.0.0.1:0".to_string(),
         timeout_secs: 5,
         default_cooldown_secs: 30,
+        state_file: None,
         providers: vec![ProviderConfig {
             name: "p1".to_string(),
             base_url: u1,
@@ -669,6 +678,7 @@ async fn clamps_assistant_tool_calls_to_128_and_drops_orphaned_tool_results() {
         listen_addr: "127.0.0.1:0".to_string(),
         timeout_secs: 5,
         default_cooldown_secs: 30,
+        state_file: None,
         providers: vec![ProviderConfig {
             name: "p1".to_string(),
             base_url: u1,
@@ -699,4 +709,79 @@ async fn clamps_assistant_tool_calls_to_128_and_drops_orphaned_tool_results() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(f1.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn persists_usage_and_status_across_restarts() {
+    let (u1, f1) = spawn_fake().await;
+    f1.rules.lock().unwrap().insert(
+        "Bearer k1".to_string(),
+        vec![rule(StatusCode::TOO_MANY_REQUESTS, r#"{"error":"limit"}"#)],
+    );
+    f1.rules.lock().unwrap().insert(
+        "Bearer k2".to_string(),
+        vec![FakeRule {
+            status: StatusCode::OK,
+            body: json!({
+                "id": "ok",
+                "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+            })
+            .to_string(),
+            retry_after: None,
+            delay_ms: 0,
+            stream_chunks: vec![],
+        }],
+    );
+
+    let kf = temp_key_file(&["k1", "k2"]);
+    let state_path = kf.with_extension("state.json");
+    let mut models = BTreeMap::new();
+    models.insert(
+        "m".to_string(),
+        vec![ModelTarget {
+            provider: "p1".to_string(),
+            model_id: "up-m".to_string(),
+        }],
+    );
+    let cfg = Config {
+        listen_addr: "127.0.0.1:0".to_string(),
+        timeout_secs: 5,
+        default_cooldown_secs: 60,
+        state_file: Some(state_path.to_string_lossy().to_string()),
+        providers: vec![ProviderConfig {
+            name: "p1".to_string(),
+            base_url: u1,
+            key_file: kf.to_string_lossy().to_string(),
+            allow_multi_key: true,
+            daily_token_limit: Some(1000),
+        }],
+        models,
+    };
+
+    let nika_url = spawn_nika(cfg.clone()).await;
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", nika_url))
+        .json(&json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // Simulate a server restart with a fresh AppState reading the same state_file.
+    let nika_url_2 = spawn_nika(cfg).await;
+    let st: Value = reqwest::get(format!("{}/status", nika_url_2))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(st["providers"][0]["keys"][0]["status"], "paused");
+    assert_eq!(st["providers"][0]["keys"][0]["errors"], 1);
+    assert_eq!(st["providers"][0]["keys"][1]["status"], "current-active");
+    assert_eq!(st["providers"][0]["keys"][1]["successes"], 1);
+    assert_eq!(st["providers"][0]["keys"][1]["total_tokens"], 30);
+
+    let _ = fs::remove_file(state_path);
 }

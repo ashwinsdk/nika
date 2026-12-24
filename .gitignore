@@ -2,3 +2,5 @@
 api-keys/
 .DS_Store
 opencode.json
+state.json
+state.json.tmp

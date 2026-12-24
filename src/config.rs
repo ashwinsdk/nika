@@ -12,6 +12,8 @@ pub struct Config {
     #[serde(default = "default_cooldown")]
     pub default_cooldown_secs: u64,
     #[serde(default)]
+    pub state_file: Option<String>,
+    #[serde(default)]
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub models: BTreeMap<String, Vec<ModelTarget>>,
@@ -50,9 +52,17 @@ impl Config {
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read config {}: {}", path.display(), e))?;
-        let cfg: Config = toml::from_str(&raw)
+        let mut cfg: Config = toml::from_str(&raw)
             .map_err(|e| format!("invalid config {}: {}", path.display(), e))?;
         cfg.validate()?;
+        if cfg.state_file.is_none() {
+            let state_path = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join("state.json"))
+                .unwrap_or_else(|| Path::new("state.json").to_path_buf());
+            cfg.state_file = Some(state_path.to_string_lossy().to_string());
+        }
         Ok(cfg)
     }
 

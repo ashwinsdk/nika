@@ -40,7 +40,56 @@ async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    refresh_upstream_quotas(Arc::clone(&state)).await;
     Json(state.status_snapshot())
+}
+
+async fn refresh_upstream_quotas(state: Arc<AppState>) {
+    let targets: Vec<(usize, usize, String, String)> = {
+        let guard = state.providers.read().expect("state lock poisoned");
+        let mut out = Vec::new();
+        for (p_idx, p) in guard.iter().enumerate() {
+            let base = p.config.base_url.trim_end_matches('/').to_string();
+            for (k_idx, k) in p.keys.iter().enumerate() {
+                out.push((p_idx, k_idx, base.clone(), k.secret.clone()));
+            }
+        }
+        out
+    };
+
+    let mut handles = Vec::with_capacity(targets.len());
+    for (p_idx, k_idx, base, secret) in targets {
+        let st = Arc::clone(&state);
+        handles.push(tokio::spawn(async move {
+            let url = format!("{}/usage", base);
+            let Ok(resp) = st
+                .client
+                .get(&url)
+                .bearer_auth(&secret)
+                .timeout(std::time::Duration::from_secs(8))
+                .send()
+                .await
+            else {
+                return;
+            };
+            if !resp.status().is_success() {
+                return;
+            }
+            let Ok(val) = resp.json::<Value>().await else {
+                return;
+            };
+            if let Some(quota) = val.get("quota") {
+                let limit = quota.get("daily_tokens_limit").and_then(Value::as_u64);
+                let used = quota.get("daily_tokens_used").and_then(Value::as_u64);
+                if let (Some(used), Some(limit)) = (used, limit) {
+                    st.record_upstream_quota(p_idx, k_idx, used, limit);
+                }
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
 }
 
 async fn post_reload(State(state): State<Arc<AppState>>) -> Response {

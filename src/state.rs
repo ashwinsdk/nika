@@ -1,17 +1,19 @@
 use crate::config::{load_keys, Config, ProviderConfig};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyStatus {
     Active,
     Paused { reset_at_unix: u64, reason: String },
     Disabled { reason: String },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KeyUsage {
     pub requests: u64,
     pub successes: u64,
@@ -21,6 +23,30 @@ pub struct KeyUsage {
     pub total_tokens: u64,
     pub rate_limit: Option<u64>,
     pub rate_remaining: Option<u64>,
+    #[serde(default)]
+    pub daily_quota_limit: Option<u64>,
+    #[serde(default)]
+    pub daily_quota_used: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedKey {
+    status: KeyStatus,
+    usage: KeyUsage,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedState {
+    providers: BTreeMap<String, BTreeMap<String, PersistedKey>>,
+}
+
+fn key_fingerprint(secret: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in secret.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("fnv1a:{:016x}", hash)
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +95,10 @@ pub struct KeyStatusView {
     pub rate_limit: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_remaining: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_quota_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_quota_used: Option<u64>,
     pub requests: u64,
     pub successes: u64,
     pub errors: u64,
@@ -86,17 +116,38 @@ pub fn now_unix() -> u64 {
 
 impl AppState {
     pub fn new(config: Config) -> Result<Self, String> {
+        let persisted = config
+            .state_file
+            .as_deref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok())
+            .unwrap_or_default();
+
+        let now = now_unix();
         let mut providers = Vec::with_capacity(config.providers.len());
         for p in &config.providers {
             let secrets = load_keys(Path::new(&p.key_file))?;
+            let saved_map = persisted.providers.get(&p.name);
             let keys = secrets
                 .into_iter()
                 .enumerate()
-                .map(|(idx, secret)| KeySlot {
-                    id: format!("key-{}", idx + 1),
-                    secret,
-                    status: KeyStatus::Active,
-                    usage: KeyUsage::default(),
+                .map(|(idx, secret)| {
+                    let fp = key_fingerprint(&secret);
+                    let (mut status, usage) = saved_map
+                        .and_then(|m| m.get(&fp))
+                        .map(|pk| (pk.status.clone(), pk.usage.clone()))
+                        .unwrap_or_else(|| (KeyStatus::Active, KeyUsage::default()));
+                    if let KeyStatus::Paused { reset_at_unix, .. } = status {
+                        if now >= reset_at_unix {
+                            status = KeyStatus::Active;
+                        }
+                    }
+                    KeySlot {
+                        id: format!("key-{}", idx + 1),
+                        secret,
+                        status,
+                        usage,
+                    }
                 })
                 .collect();
             providers.push(ProviderState {
@@ -160,6 +211,39 @@ impl AppState {
         }
     }
 
+    fn save_locked(&self, providers: &[ProviderState]) {
+        let Some(path_str) = self.config.state_file.as_deref() else {
+            return;
+        };
+        let mut persisted = PersistedState::default();
+        for p in providers {
+            let mut keys_map = BTreeMap::new();
+            for k in &p.keys {
+                keys_map.insert(
+                    key_fingerprint(&k.secret),
+                    PersistedKey {
+                        status: k.status.clone(),
+                        usage: k.usage.clone(),
+                    },
+                );
+            }
+            persisted.providers.insert(p.config.name.clone(), keys_map);
+        }
+        let Ok(json) = serde_json::to_string_pretty(&persisted) else {
+            return;
+        };
+        let path = Path::new(path_str);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let tmp_path = path.with_extension("json.tmp");
+        if fs::write(&tmp_path, json).is_ok() {
+            let _ = fs::rename(&tmp_path, path);
+        }
+    }
+
     pub fn record_success(
         &self,
         provider_idx: usize,
@@ -177,6 +261,7 @@ impl AppState {
             slot.usage.prompt_tokens += prompt_tokens;
             slot.usage.completion_tokens += completion_tokens;
             slot.usage.total_tokens += total_tokens;
+            self.save_locked(&guard);
         }
     }
 
@@ -199,6 +284,7 @@ impl AppState {
             slot.usage.prompt_tokens += prompt_tokens;
             slot.usage.completion_tokens += completion_tokens;
             slot.usage.total_tokens += total_tokens;
+            self.save_locked(&guard);
         }
     }
 
@@ -209,6 +295,25 @@ impl AppState {
             .and_then(|p| p.keys.get_mut(key_idx))
         {
             slot.usage.errors += 1;
+            self.save_locked(&guard);
+        }
+    }
+
+    pub fn record_upstream_quota(
+        &self,
+        provider_idx: usize,
+        key_idx: usize,
+        used: u64,
+        limit: u64,
+    ) {
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        if let Some(slot) = guard
+            .get_mut(provider_idx)
+            .and_then(|p| p.keys.get_mut(key_idx))
+        {
+            slot.usage.daily_quota_used = Some(used);
+            slot.usage.daily_quota_limit = Some(limit);
+            self.save_locked(&guard);
         }
     }
 
@@ -233,6 +338,7 @@ impl AppState {
             if remaining.is_some() {
                 slot.usage.rate_remaining = remaining;
             }
+            self.save_locked(&guard);
         }
     }
 
@@ -263,6 +369,7 @@ impl AppState {
                 })
                 .collect();
         }
+        self.save_locked(&guard);
         Ok(())
     }
 
@@ -282,6 +389,7 @@ impl AppState {
                 reset_at_unix,
                 reason: reason.to_string(),
             };
+            self.save_locked(&guard);
         }
     }
 
@@ -294,6 +402,7 @@ impl AppState {
             slot.status = KeyStatus::Disabled {
                 reason: reason.to_string(),
             };
+            self.save_locked(&guard);
         }
     }
 
@@ -360,6 +469,8 @@ impl AppState {
                             used_percent,
                             rate_limit: k.usage.rate_limit,
                             rate_remaining: k.usage.rate_remaining,
+                            daily_quota_limit: k.usage.daily_quota_limit,
+                            daily_quota_used: k.usage.daily_quota_used,
                             requests: k.usage.requests,
                             successes: k.usage.successes,
                             errors: k.usage.errors,
@@ -388,8 +499,13 @@ fn compute_used_percent(
     if matches!(status, KeyStatus::Paused { .. }) {
         return Some(100.0);
     }
-    if let Some(limit) = daily_token_limit {
+    if let (Some(used), Some(limit)) = (usage.daily_quota_used, usage.daily_quota_limit) {
         if limit > 0 {
+            return Some(((used as f64) * 100.0 / (limit as f64)).min(100.0));
+        }
+    }
+    if let Some(limit) = daily_token_limit {
+        if limit > 0 && usage.requests > 0 {
             return Some(((usage.total_tokens as f64) * 100.0 / (limit as f64)).min(100.0));
         }
     }

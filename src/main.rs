@@ -100,13 +100,24 @@ async fn run_status() {
                     let oks = k.get("successes").and_then(|v| v.as_u64()).unwrap_or(0);
                     let errs = k.get("errors").and_then(|v| v.as_u64()).unwrap_or(0);
                     let toks = k.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let used = match k.get("used_percent").and_then(|v| v.as_f64()) {
-                        Some(pct) => format!("used={:.1}%", pct),
-                        None => "used=unknown".to_string(),
+                    let quota = match k.get("used_percent").and_then(|v| v.as_f64()) {
+                        Some(pct) => format!("quota={:.1}%", pct),
+                        None => "quota=unknown".to_string(),
+                    };
+                    let rate = match (
+                        k.get("rate_limit").and_then(|v| v.as_u64()),
+                        k.get("rate_remaining").and_then(|v| v.as_u64()),
+                    ) {
+                        (Some(lim), Some(rem)) if lim > 0 => {
+                            let used = lim.saturating_sub(rem);
+                            let pct = (used as f64) * 100.0 / (lim as f64);
+                            format!(" | rate={}/{} ({:.1}%)", used, lim, pct)
+                        }
+                        _ => String::new(),
                     };
                     let usage = format!(
-                        "{} | reqs={} ok={} err={} tokens={}",
-                        used, reqs, oks, errs, toks
+                        "{}{} | reqs={} ok={} err={} tokens={}",
+                        quota, rate, reqs, oks, errs, toks
                     );
                     match (reason, reset) {
                         (Some(r), Some(ts)) => {

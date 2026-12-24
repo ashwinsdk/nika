@@ -7,6 +7,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -67,6 +69,9 @@ async fn chat_completions(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    if is_stream && payload.get("stream_options").is_none() {
+        payload["stream_options"] = json!({"include_usage": true});
+    }
 
     let mut last_status = StatusCode::SERVICE_UNAVAILABLE;
     let mut last_body = json!({"error": {"message": "no active keys available"}}).to_string();
@@ -118,7 +123,7 @@ async fn chat_completions(
             state.record_rate_limit(p_idx, k_idx, rl_limit, rl_remaining);
 
             if status.is_success() {
-                return forward_success(&state, p_idx, k_idx, resp, is_stream).await;
+                return forward_success(Arc::clone(&state), p_idx, k_idx, resp, is_stream).await;
             }
 
             state.record_error(p_idx, k_idx);
@@ -192,10 +197,10 @@ async fn chat_completions(
 }
 
 async fn forward_success(
-    state: &AppState,
+    state: Arc<AppState>,
     p_idx: usize,
     k_idx: usize,
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
     is_stream: bool,
 ) -> Response {
     let content_type = resp
@@ -211,7 +216,17 @@ async fn forward_success(
 
     if is_stream {
         state.record_success(p_idx, k_idx, 0, 0, 0);
-        let body = Body::from_stream(resp.bytes_stream());
+        let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
+        tokio::spawn(async move {
+            let mut line_buf = String::new();
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                extract_sse_usage(&chunk, &mut line_buf, &state, p_idx, k_idx);
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let body = Body::from_stream(ReceiverStream::new(rx));
         Response::builder()
             .status(StatusCode::OK)
             .header("content-type", content_type)
@@ -231,6 +246,28 @@ async fn forward_success(
             Err(_) => {
                 state.record_error(p_idx, k_idx);
                 json_error(StatusCode::BAD_GATEWAY, "upstream read failed")
+            }
+        }
+    }
+}
+
+fn extract_sse_usage(
+    chunk: &[u8],
+    line_buf: &mut String,
+    state: &AppState,
+    p_idx: usize,
+    k_idx: usize,
+) {
+    let text = String::from_utf8_lossy(chunk);
+    line_buf.push_str(&text);
+    while let Some(pos) = line_buf.find('\n') {
+        let line = line_buf[..pos].trim().to_string();
+        line_buf.drain(..=pos);
+        if let Some(data) = line.strip_prefix("data:") {
+            let payload = data.trim();
+            if payload != "[DONE]" && payload.contains("\"usage\"") {
+                let (pt, ct, tt) = parse_usage(payload.as_bytes());
+                state.record_tokens(p_idx, k_idx, pt, ct, tt);
             }
         }
     }

@@ -469,6 +469,7 @@ async fn streaming_rotates_before_first_byte() {
             delay_ms: 0,
             stream_chunks: vec![
                 "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n".to_string(),
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":12,\"total_tokens\":42}}\n\n".to_string(),
                 "data: [DONE]\n\n".to_string(),
             ],
         }],
@@ -506,6 +507,13 @@ async fn streaming_rotates_before_first_byte() {
     assert_eq!(r.status(), StatusCode::OK);
     let text = r.text().await.unwrap();
     assert!(text.contains("data: [DONE]"));
+    let st: Value = reqwest::get(format!("{}/status", nika_url))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["providers"][0]["keys"][1]["total_tokens"], 42);
 }
 
 #[tokio::test]

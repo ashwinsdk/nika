@@ -180,6 +180,28 @@ impl AppState {
         }
     }
 
+    pub fn record_tokens(
+        &self,
+        provider_idx: usize,
+        key_idx: usize,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+    ) {
+        if prompt_tokens == 0 && completion_tokens == 0 && total_tokens == 0 {
+            return;
+        }
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        if let Some(slot) = guard
+            .get_mut(provider_idx)
+            .and_then(|p| p.keys.get_mut(key_idx))
+        {
+            slot.usage.prompt_tokens += prompt_tokens;
+            slot.usage.completion_tokens += completion_tokens;
+            slot.usage.total_tokens += total_tokens;
+        }
+    }
+
     pub fn record_error(&self, provider_idx: usize, key_idx: usize) {
         let mut guard = self.providers.write().expect("state lock poisoned");
         if let Some(slot) = guard
@@ -363,12 +385,6 @@ fn compute_used_percent(
     usage: &KeyUsage,
     daily_token_limit: Option<u64>,
 ) -> Option<f64> {
-    if let (Some(limit), Some(remaining)) = (usage.rate_limit, usage.rate_remaining) {
-        if limit > 0 {
-            let used = limit.saturating_sub(remaining);
-            return Some(((used as f64) * 100.0 / (limit as f64)).min(100.0));
-        }
-    }
     if matches!(status, KeyStatus::Paused { .. }) {
         return Some(100.0);
     }

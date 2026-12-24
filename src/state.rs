@@ -315,10 +315,10 @@ impl AppState {
     pub fn status_snapshot(&self) -> StatusResponse {
         let now = now_unix();
         let mut guard = self.providers.write().expect("state lock poisoned");
+        let mut seen_current_active = false;
         let providers = guard
             .iter_mut()
             .map(|p| {
-                let mut seen_current_active = false;
                 let daily_limit = p.config.daily_token_limit;
                 let keys = p
                     .keys

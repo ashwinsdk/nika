@@ -24,6 +24,8 @@ pub struct ProviderConfig {
     pub key_file: String,
     #[serde(default)]
     pub allow_multi_key: bool,
+    #[serde(default)]
+    pub daily_token_limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

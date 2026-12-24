@@ -168,6 +168,7 @@ async fn models_returns_only_mapped_names() {
             base_url: u1,
             key_file: kf.to_string_lossy().to_string(),
             allow_multi_key: true,
+            daily_token_limit: None,
         }],
         models,
     };
@@ -216,6 +217,7 @@ async fn rate_limit_429_and_402_pause_and_rotate_and_429_when_all_paused() {
             base_url: u1,
             key_file: kf.to_string_lossy().to_string(),
             allow_multi_key: true,
+            daily_token_limit: None,
         }],
         models,
     };
@@ -268,6 +270,7 @@ async fn bad_key_401_disables_and_rotates() {
             base_url: u1,
             key_file: kf.to_string_lossy().to_string(),
             allow_multi_key: true,
+            daily_token_limit: None,
         }],
         models,
     };
@@ -288,7 +291,7 @@ async fn bad_key_401_disables_and_rotates() {
         .await
         .unwrap();
     assert_eq!(st["providers"][0]["keys"][0]["status"], "disabled");
-    assert_eq!(st["providers"][0]["keys"][1]["status"], "active");
+    assert_eq!(st["providers"][0]["keys"][1]["status"], "current-active");
 }
 
 #[tokio::test]
@@ -320,6 +323,7 @@ async fn forbidden_403_rotates_only_on_key_or_quota() {
             base_url: u1,
             key_file: kf.to_string_lossy().to_string(),
             allow_multi_key: true,
+            daily_token_limit: None,
         }],
         models,
     };
@@ -361,6 +365,7 @@ async fn bad_request_400_does_not_rotate() {
             base_url: u1,
             key_file: kf.to_string_lossy().to_string(),
             allow_multi_key: true,
+            daily_token_limit: None,
         }],
         models,
     };
@@ -416,12 +421,14 @@ async fn timeout_and_5xx_fall_back_to_next_site_without_pausing_key() {
                 base_url: u1,
                 key_file: kf1.to_string_lossy().to_string(),
                 allow_multi_key: false,
+                daily_token_limit: None,
             },
             ProviderConfig {
                 name: "p2".to_string(),
                 base_url: u2,
                 key_file: kf2.to_string_lossy().to_string(),
                 allow_multi_key: false,
+                daily_token_limit: None,
             },
         ],
         models,
@@ -443,7 +450,7 @@ async fn timeout_and_5xx_fall_back_to_next_site_without_pausing_key() {
         .json()
         .await
         .unwrap();
-    assert_eq!(st["providers"][0]["keys"][0]["status"], "active");
+    assert_eq!(st["providers"][0]["keys"][0]["status"], "current-active");
 }
 
 #[tokio::test]
@@ -484,6 +491,7 @@ async fn streaming_rotates_before_first_byte() {
             base_url: u1,
             key_file: kf.to_string_lossy().to_string(),
             allow_multi_key: true,
+            daily_token_limit: None,
         }],
         models,
     };
@@ -534,12 +542,14 @@ async fn disallow_multi_key_skips_second_key_on_same_site() {
                 base_url: u1,
                 key_file: kf1.to_string_lossy().to_string(),
                 allow_multi_key: false,
+                daily_token_limit: None,
             },
             ProviderConfig {
                 name: "p2".to_string(),
                 base_url: u2,
                 key_file: kf2.to_string_lossy().to_string(),
                 allow_multi_key: false,
+                daily_token_limit: None,
             },
         ],
         models,
@@ -593,6 +603,7 @@ async fn status_tracks_usage_and_reload_loads_new_keys() {
             base_url: u1,
             key_file: kf.to_string_lossy().to_string(),
             allow_multi_key: true,
+            daily_token_limit: None,
         }],
         models,
     };

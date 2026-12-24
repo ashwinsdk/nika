@@ -19,6 +19,8 @@ pub struct KeyUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    pub rate_limit: Option<u64>,
+    pub rate_remaining: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +63,12 @@ pub struct KeyStatusView {
     pub reset_at_unix: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_remaining: Option<u64>,
     pub requests: u64,
     pub successes: u64,
     pub errors: u64,
@@ -182,6 +190,30 @@ impl AppState {
         }
     }
 
+    pub fn record_rate_limit(
+        &self,
+        provider_idx: usize,
+        key_idx: usize,
+        limit: Option<u64>,
+        remaining: Option<u64>,
+    ) {
+        if limit.is_none() && remaining.is_none() {
+            return;
+        }
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        if let Some(slot) = guard
+            .get_mut(provider_idx)
+            .and_then(|p| p.keys.get_mut(key_idx))
+        {
+            if limit.is_some() {
+                slot.usage.rate_limit = limit;
+            }
+            if remaining.is_some() {
+                slot.usage.rate_remaining = remaining;
+            }
+        }
+    }
+
     pub fn reload_keys(&self) -> Result<(), String> {
         let mut guard = self.providers.write().expect("state lock poisoned");
         for provider in guard.iter_mut() {
@@ -264,6 +296,8 @@ impl AppState {
         let providers = guard
             .iter_mut()
             .map(|p| {
+                let mut seen_current_active = false;
+                let daily_limit = p.config.daily_token_limit;
                 let keys = p
                     .keys
                     .iter_mut()
@@ -273,46 +307,43 @@ impl AppState {
                                 k.status = KeyStatus::Active;
                             }
                         }
-                        match &k.status {
-                            KeyStatus::Active => KeyStatusView {
-                                id: k.id.clone(),
-                                status: "active".to_string(),
-                                reset_at_unix: None,
-                                reason: None,
-                                requests: k.usage.requests,
-                                successes: k.usage.successes,
-                                errors: k.usage.errors,
-                                prompt_tokens: k.usage.prompt_tokens,
-                                completion_tokens: k.usage.completion_tokens,
-                                total_tokens: k.usage.total_tokens,
-                            },
+                        let used_percent = compute_used_percent(&k.status, &k.usage, daily_limit);
+                        let (status, reset_at_unix, reason) = match &k.status {
+                            KeyStatus::Active => {
+                                let label = if !seen_current_active {
+                                    seen_current_active = true;
+                                    "current-active"
+                                } else {
+                                    "active"
+                                };
+                                (label.to_string(), None, None)
+                            }
                             KeyStatus::Paused {
                                 reset_at_unix,
                                 reason,
-                            } => KeyStatusView {
-                                id: k.id.clone(),
-                                status: "paused".to_string(),
-                                reset_at_unix: Some(*reset_at_unix),
-                                reason: Some(reason.clone()),
-                                requests: k.usage.requests,
-                                successes: k.usage.successes,
-                                errors: k.usage.errors,
-                                prompt_tokens: k.usage.prompt_tokens,
-                                completion_tokens: k.usage.completion_tokens,
-                                total_tokens: k.usage.total_tokens,
-                            },
-                            KeyStatus::Disabled { reason } => KeyStatusView {
-                                id: k.id.clone(),
-                                status: "disabled".to_string(),
-                                reset_at_unix: None,
-                                reason: Some(reason.clone()),
-                                requests: k.usage.requests,
-                                successes: k.usage.successes,
-                                errors: k.usage.errors,
-                                prompt_tokens: k.usage.prompt_tokens,
-                                completion_tokens: k.usage.completion_tokens,
-                                total_tokens: k.usage.total_tokens,
-                            },
+                            } => (
+                                "paused".to_string(),
+                                Some(*reset_at_unix),
+                                Some(reason.clone()),
+                            ),
+                            KeyStatus::Disabled { reason } => {
+                                ("disabled".to_string(), None, Some(reason.clone()))
+                            }
+                        };
+                        KeyStatusView {
+                            id: k.id.clone(),
+                            status,
+                            reset_at_unix,
+                            reason,
+                            used_percent,
+                            rate_limit: k.usage.rate_limit,
+                            rate_remaining: k.usage.rate_remaining,
+                            requests: k.usage.requests,
+                            successes: k.usage.successes,
+                            errors: k.usage.errors,
+                            prompt_tokens: k.usage.prompt_tokens,
+                            completion_tokens: k.usage.completion_tokens,
+                            total_tokens: k.usage.total_tokens,
                         }
                     })
                     .collect();
@@ -325,4 +356,26 @@ impl AppState {
             .collect();
         StatusResponse { providers }
     }
+}
+
+fn compute_used_percent(
+    status: &KeyStatus,
+    usage: &KeyUsage,
+    daily_token_limit: Option<u64>,
+) -> Option<f64> {
+    if let (Some(limit), Some(remaining)) = (usage.rate_limit, usage.rate_remaining) {
+        if limit > 0 {
+            let used = limit.saturating_sub(remaining);
+            return Some(((used as f64) * 100.0 / (limit as f64)).min(100.0));
+        }
+    }
+    if matches!(status, KeyStatus::Paused { .. }) {
+        return Some(100.0);
+    }
+    if let Some(limit) = daily_token_limit {
+        if limit > 0 {
+            return Some(((usage.total_tokens as f64) * 100.0 / (limit as f64)).min(100.0));
+        }
+    }
+    None
 }

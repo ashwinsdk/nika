@@ -114,6 +114,9 @@ async fn chat_completions(
             };
 
             let status = resp.status();
+            let (rl_limit, rl_remaining) = parse_rate_limit_headers(resp.headers());
+            state.record_rate_limit(p_idx, k_idx, rl_limit, rl_remaining);
+
             if status.is_success() {
                 return forward_success(&state, p_idx, k_idx, resp, is_stream).await;
             }
@@ -253,6 +256,18 @@ fn parse_usage(bytes: &[u8]) -> (u64, u64, u64) {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     (pt, ct, tt)
+}
+
+fn parse_rate_limit_headers(headers: &HeaderMap) -> (Option<u64>, Option<u64>) {
+    let limit = headers
+        .get("x-ratelimit-limit")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let remaining = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    (limit, remaining)
 }
 
 fn parse_reset_unix(headers: &HeaderMap, default_cooldown_secs: u64) -> u64 {

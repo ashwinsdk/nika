@@ -100,7 +100,14 @@ async fn run_status() {
                     let oks = k.get("successes").and_then(|v| v.as_u64()).unwrap_or(0);
                     let errs = k.get("errors").and_then(|v| v.as_u64()).unwrap_or(0);
                     let toks = k.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let usage = format!("reqs={} ok={} err={} tokens={}", reqs, oks, errs, toks);
+                    let used = match k.get("used_percent").and_then(|v| v.as_f64()) {
+                        Some(pct) => format!("used={:.1}%", pct),
+                        None => "used=unknown".to_string(),
+                    };
+                    let usage = format!(
+                        "{} | reqs={} ok={} err={} tokens={}",
+                        used, reqs, oks, errs, toks
+                    );
                     match (reason, reset) {
                         (Some(r), Some(ts)) => {
                             println!("  {} {} ({}, reset={}) | {}", id, st, r, ts, usage)

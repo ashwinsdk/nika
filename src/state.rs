@@ -11,11 +11,22 @@ pub enum KeyStatus {
     Disabled { reason: String },
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct KeyUsage {
+    pub requests: u64,
+    pub successes: u64,
+    pub errors: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct KeySlot {
     pub id: String,
     pub secret: String,
     pub status: KeyStatus,
+    pub usage: KeyUsage,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +61,12 @@ pub struct KeyStatusView {
     pub reset_at_unix: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    pub requests: u64,
+    pub successes: u64,
+    pub errors: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
 }
 
 pub fn now_unix() -> u64 {
@@ -71,6 +88,7 @@ impl AppState {
                     id: format!("key-{}", idx + 1),
                     secret,
                     status: KeyStatus::Active,
+                    usage: KeyUsage::default(),
                 })
                 .collect();
             providers.push(ProviderState {
@@ -122,6 +140,76 @@ impl AppState {
             }
         }
         out
+    }
+
+    pub fn record_attempt(&self, provider_idx: usize, key_idx: usize) {
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        if let Some(slot) = guard
+            .get_mut(provider_idx)
+            .and_then(|p| p.keys.get_mut(key_idx))
+        {
+            slot.usage.requests += 1;
+        }
+    }
+
+    pub fn record_success(
+        &self,
+        provider_idx: usize,
+        key_idx: usize,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+    ) {
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        if let Some(slot) = guard
+            .get_mut(provider_idx)
+            .and_then(|p| p.keys.get_mut(key_idx))
+        {
+            slot.usage.successes += 1;
+            slot.usage.prompt_tokens += prompt_tokens;
+            slot.usage.completion_tokens += completion_tokens;
+            slot.usage.total_tokens += total_tokens;
+        }
+    }
+
+    pub fn record_error(&self, provider_idx: usize, key_idx: usize) {
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        if let Some(slot) = guard
+            .get_mut(provider_idx)
+            .and_then(|p| p.keys.get_mut(key_idx))
+        {
+            slot.usage.errors += 1;
+        }
+    }
+
+    pub fn reload_keys(&self) -> Result<(), String> {
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        for provider in guard.iter_mut() {
+            let secrets = load_keys(Path::new(&provider.config.key_file))?;
+            let existing = std::mem::take(&mut provider.keys);
+            provider.keys = secrets
+                .into_iter()
+                .enumerate()
+                .map(|(idx, secret)| {
+                    if let Some(prev) = existing.iter().find(|k| k.secret == secret) {
+                        KeySlot {
+                            id: format!("key-{}", idx + 1),
+                            secret,
+                            status: prev.status.clone(),
+                            usage: prev.usage.clone(),
+                        }
+                    } else {
+                        KeySlot {
+                            id: format!("key-{}", idx + 1),
+                            secret,
+                            status: KeyStatus::Active,
+                            usage: KeyUsage::default(),
+                        }
+                    }
+                })
+                .collect();
+        }
+        Ok(())
     }
 
     pub fn mark_paused(
@@ -191,6 +279,12 @@ impl AppState {
                                 status: "active".to_string(),
                                 reset_at_unix: None,
                                 reason: None,
+                                requests: k.usage.requests,
+                                successes: k.usage.successes,
+                                errors: k.usage.errors,
+                                prompt_tokens: k.usage.prompt_tokens,
+                                completion_tokens: k.usage.completion_tokens,
+                                total_tokens: k.usage.total_tokens,
                             },
                             KeyStatus::Paused {
                                 reset_at_unix,
@@ -200,12 +294,24 @@ impl AppState {
                                 status: "paused".to_string(),
                                 reset_at_unix: Some(*reset_at_unix),
                                 reason: Some(reason.clone()),
+                                requests: k.usage.requests,
+                                successes: k.usage.successes,
+                                errors: k.usage.errors,
+                                prompt_tokens: k.usage.prompt_tokens,
+                                completion_tokens: k.usage.completion_tokens,
+                                total_tokens: k.usage.total_tokens,
                             },
                             KeyStatus::Disabled { reason } => KeyStatusView {
                                 id: k.id.clone(),
                                 status: "disabled".to_string(),
                                 reset_at_unix: None,
                                 reason: Some(reason.clone()),
+                                requests: k.usage.requests,
+                                successes: k.usage.successes,
+                                errors: k.usage.errors,
+                                prompt_tokens: k.usage.prompt_tokens,
+                                completion_tokens: k.usage.completion_tokens,
+                                total_tokens: k.usage.total_tokens,
                             },
                         }
                     })

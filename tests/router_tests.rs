@@ -556,3 +556,80 @@ async fn disallow_multi_key_skips_second_key_on_same_site() {
     assert_eq!(f1.calls.lock().unwrap().len(), 1);
     assert_eq!(f2.calls.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn status_tracks_usage_and_reload_loads_new_keys() {
+    let (u1, f1) = spawn_fake().await;
+    f1.rules.lock().unwrap().insert(
+        "Bearer k1".to_string(),
+        vec![FakeRule {
+            status: StatusCode::OK,
+            body: json!({
+                "id": "ok",
+                "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            })
+            .to_string(),
+            retry_after: None,
+            delay_ms: 0,
+            stream_chunks: vec![],
+        }],
+    );
+    let kf = temp_key_file(&["k1"]);
+    let mut models = BTreeMap::new();
+    models.insert(
+        "m".to_string(),
+        vec![ModelTarget {
+            provider: "p1".to_string(),
+            model_id: "up-m".to_string(),
+        }],
+    );
+    let cfg = Config {
+        listen_addr: "127.0.0.1:0".to_string(),
+        timeout_secs: 5,
+        default_cooldown_secs: 30,
+        providers: vec![ProviderConfig {
+            name: "p1".to_string(),
+            base_url: u1,
+            key_file: kf.to_string_lossy().to_string(),
+            allow_multi_key: true,
+        }],
+        models,
+    };
+    let nika_url = spawn_nika(cfg).await;
+    let client = reqwest::Client::new();
+    let r = client
+        .post(format!("{}/v1/chat/completions", nika_url))
+        .json(&json!({"model":"m","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let st: Value = reqwest::get(format!("{}/status", nika_url))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["providers"][0]["keys"][0]["requests"], 1);
+    assert_eq!(st["providers"][0]["keys"][0]["successes"], 1);
+    assert_eq!(st["providers"][0]["keys"][0]["total_tokens"], 15);
+
+    fs::write(&kf, "k1\nk2\n").unwrap();
+    let rel = client
+        .post(format!("{}/reload", nika_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rel.status(), StatusCode::OK);
+
+    let st2: Value = reqwest::get(format!("{}/status", nika_url))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st2["providers"][0]["keys"].as_array().unwrap().len(), 2);
+    assert_eq!(st2["providers"][0]["keys"][1]["requests"], 0);
+}

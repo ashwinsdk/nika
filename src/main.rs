@@ -2,8 +2,10 @@ use nika::config::Config;
 use nika::proxy::router;
 use nika::state::AppState;
 use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,10 +96,17 @@ async fn run_status() {
                     let st = k.get("status").and_then(|v| v.as_str()).unwrap_or("?");
                     let reason = k.get("reason").and_then(|v| v.as_str());
                     let reset = k.get("reset_at_unix").and_then(|v| v.as_u64());
+                    let reqs = k.get("requests").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let oks = k.get("successes").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let errs = k.get("errors").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let toks = k.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let usage = format!("reqs={} ok={} err={} tokens={}", reqs, oks, errs, toks);
                     match (reason, reset) {
-                        (Some(r), Some(ts)) => println!("  {} {} ({}, reset={})", id, st, r, ts),
-                        (Some(r), None) => println!("  {} {} ({})", id, st, r),
-                        _ => println!("  {} {}", id, st),
+                        (Some(r), Some(ts)) => {
+                            println!("  {} {} ({}, reset={}) | {}", id, st, r, ts, usage)
+                        }
+                        (Some(r), None) => println!("  {} {} ({}) | {}", id, st, r, usage),
+                        _ => println!("  {} {} | {}", id, st, usage),
                     }
                 }
             }
@@ -152,12 +161,105 @@ fn run_opencode(args: &[String]) {
     }
 }
 
+async fn run_add_key() {
+    let config = load_config_or_exit();
+    if config.providers.is_empty() {
+        eprintln!("no providers configured");
+        std::process::exit(1);
+    }
+
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+
+    let provider_idx = if config.providers.len() == 1 {
+        0
+    } else {
+        for (i, p) in config.providers.iter().enumerate() {
+            println!("{}. {} ({})", i + 1, p.name, p.key_file);
+        }
+        print!("Select provider [1]: ");
+        let _ = io::stdout().flush();
+        let choice = lines
+            .next()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if choice.is_empty() {
+            0
+        } else {
+            match choice.parse::<usize>() {
+                Ok(n) if n >= 1 && n <= config.providers.len() => n - 1,
+                _ => {
+                    eprintln!("invalid provider selection");
+                    std::process::exit(1);
+                }
+            }
+        }
+    };
+
+    let provider = &config.providers[provider_idx];
+    print!("Enter API key for {}: ", provider.name);
+    let _ = io::stdout().flush();
+    let key = lines
+        .next()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if key.is_empty() {
+        eprintln!("empty key, nothing added");
+        std::process::exit(1);
+    }
+
+    let key_path = Path::new(&provider.key_file);
+    if let Some(parent) = key_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                eprintln!("failed to create dir: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let needs_newline = fs::read_to_string(key_path)
+        .map(|s| !s.is_empty() && !s.ends_with('\n'))
+        .unwrap_or(false);
+
+    let mut file = match OpenOptions::new().create(true).append(true).open(key_path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("failed to open {}: {}", key_path.display(), e);
+            std::process::exit(1);
+        }
+    };
+    if needs_newline {
+        let _ = writeln!(file);
+    }
+    if let Err(e) = writeln!(file, "{}", key) {
+        eprintln!("failed to write key: {}", e);
+        std::process::exit(1);
+    }
+
+    println!("Added key to {} ({}).", provider.name, provider.key_file);
+
+    if TcpStream::connect(&config.listen_addr).is_ok() {
+        let url = format!("http://{}/reload", config.listen_addr);
+        if let Ok(resp) = reqwest::Client::new().post(&url).send().await {
+            if resp.status().is_success() {
+                println!("Reloaded running nika server.");
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("serve") => run_serve().await,
         Some("status") => run_status().await,
+        Some("add-key") => run_add_key().await,
         _ => run_opencode(&args),
     }
 }

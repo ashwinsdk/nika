@@ -13,6 +13,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/status", get(get_status))
+        .route("/reload", post(post_reload))
         .with_state(state)
 }
 
@@ -37,6 +38,13 @@ async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 
 async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(state.status_snapshot())
+}
+
+async fn post_reload(State(state): State<Arc<AppState>>) -> Response {
+    match state.reload_keys() {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 async fn chat_completions(
@@ -86,6 +94,7 @@ async fn chat_completions(
 
         for (k_idx, secret) in keys {
             any_tried = true;
+            state.record_attempt(p_idx, k_idx);
             let resp = match state
                 .client
                 .post(&url)
@@ -96,6 +105,7 @@ async fn chat_completions(
             {
                 Ok(r) => r,
                 Err(_) => {
+                    state.record_error(p_idx, k_idx);
                     last_status = StatusCode::BAD_GATEWAY;
                     last_body =
                         json!({"error": {"message": "upstream request failed"}}).to_string();
@@ -105,8 +115,10 @@ async fn chat_completions(
 
             let status = resp.status();
             if status.is_success() {
-                return forward_success(resp, is_stream).await;
+                return forward_success(&state, p_idx, k_idx, resp, is_stream).await;
             }
+
+            state.record_error(p_idx, k_idx);
 
             let headers = resp.headers().clone();
             let err_text = resp.text().await.unwrap_or_default();
@@ -176,7 +188,13 @@ async fn chat_completions(
     raw_response(last_status, &last_body)
 }
 
-async fn forward_success(resp: reqwest::Response, is_stream: bool) -> Response {
+async fn forward_success(
+    state: &AppState,
+    p_idx: usize,
+    k_idx: usize,
+    resp: reqwest::Response,
+    is_stream: bool,
+) -> Response {
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -189,6 +207,7 @@ async fn forward_success(resp: reqwest::Response, is_stream: bool) -> Response {
         .to_string();
 
     if is_stream {
+        state.record_success(p_idx, k_idx, 0, 0, 0);
         let body = Body::from_stream(resp.bytes_stream());
         Response::builder()
             .status(StatusCode::OK)
@@ -197,14 +216,43 @@ async fn forward_success(resp: reqwest::Response, is_stream: bool) -> Response {
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     } else {
         match resp.bytes().await {
-            Ok(bytes) => Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", content_type)
-                .body(Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-            Err(_) => json_error(StatusCode::BAD_GATEWAY, "upstream read failed"),
+            Ok(bytes) => {
+                let (pt, ct, tt) = parse_usage(&bytes);
+                state.record_success(p_idx, k_idx, pt, ct, tt);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", content_type)
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            }
+            Err(_) => {
+                state.record_error(p_idx, k_idx);
+                json_error(StatusCode::BAD_GATEWAY, "upstream read failed")
+            }
         }
     }
+}
+
+fn parse_usage(bytes: &[u8]) -> (u64, u64, u64) {
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return (0, 0, 0);
+    };
+    let Some(usage) = val.get("usage") else {
+        return (0, 0, 0);
+    };
+    let pt = usage
+        .get("prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let ct = usage
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let tt = usage
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    (pt, ct, tt)
 }
 
 fn parse_reset_unix(headers: &HeaderMap, default_cooldown_secs: u64) -> u64 {

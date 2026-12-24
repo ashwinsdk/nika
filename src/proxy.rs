@@ -6,6 +6,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -72,6 +73,7 @@ async fn chat_completions(
     if is_stream && payload.get("stream_options").is_none() {
         payload["stream_options"] = json!({"include_usage": true});
     }
+    clamp_tool_calls(&mut payload, 128);
 
     let mut last_status = StatusCode::SERVICE_UNAVAILABLE;
     let mut last_body = json!({"error": {"message": "no active keys available"}}).to_string();
@@ -293,6 +295,38 @@ fn parse_usage(bytes: &[u8]) -> (u64, u64, u64) {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     (pt, ct, tt)
+}
+
+fn clamp_tool_calls(payload: &mut Value, max_calls: usize) {
+    let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut removed_ids = HashSet::new();
+    for msg in messages.iter_mut() {
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            if calls.len() > max_calls {
+                let drop_count = calls.len() - max_calls;
+                for dropped in calls.drain(..drop_count) {
+                    if let Some(id) = dropped.get("id").and_then(Value::as_str) {
+                        removed_ids.insert(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !removed_ids.is_empty() {
+        messages.retain(|msg| {
+            if msg.get("role").and_then(Value::as_str) == Some("tool") {
+                if let Some(id) = msg.get("tool_call_id").and_then(Value::as_str) {
+                    return !removed_ids.contains(id);
+                }
+            }
+            true
+        });
+    }
 }
 
 fn parse_rate_limit_headers(headers: &HeaderMap) -> (Option<u64>, Option<u64>) {

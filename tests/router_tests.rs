@@ -652,3 +652,51 @@ async fn status_tracks_usage_and_reload_loads_new_keys() {
     assert_eq!(st2["providers"][0]["keys"].as_array().unwrap().len(), 2);
     assert_eq!(st2["providers"][0]["keys"][1]["requests"], 0);
 }
+
+#[tokio::test]
+async fn clamps_assistant_tool_calls_to_128_and_drops_orphaned_tool_results() {
+    let (u1, f1) = spawn_fake().await;
+    let kf = temp_key_file(&["k1"]);
+    let mut models = BTreeMap::new();
+    models.insert(
+        "m".to_string(),
+        vec![ModelTarget {
+            provider: "p1".to_string(),
+            model_id: "up-m".to_string(),
+        }],
+    );
+    let cfg = Config {
+        listen_addr: "127.0.0.1:0".to_string(),
+        timeout_secs: 5,
+        default_cooldown_secs: 30,
+        providers: vec![ProviderConfig {
+            name: "p1".to_string(),
+            base_url: u1,
+            key_file: kf.to_string_lossy().to_string(),
+            allow_multi_key: true,
+            daily_token_limit: None,
+        }],
+        models,
+    };
+    let nika_url = spawn_nika(cfg).await;
+
+    let mut tool_calls = Vec::new();
+    let mut messages = Vec::new();
+    for i in 0..130 {
+        tool_calls.push(json!({"id": format!("call_{}", i), "type": "function"}));
+    }
+    messages.push(json!({"role": "assistant", "tool_calls": tool_calls}));
+    for i in 0..130 {
+        messages
+            .push(json!({"role": "tool", "tool_call_id": format!("call_{}", i), "content": "ok"}));
+    }
+
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", nika_url))
+        .json(&json!({"model": "m", "messages": messages}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(f1.calls.lock().unwrap().len(), 1);
+}

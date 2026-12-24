@@ -18,9 +18,9 @@ Other model tested:
 
 Model tested: glm-5.3-flash-uncensored
 - Model list (GET /v1/models): PASS (HTTP 200, 53 models, 2.25s)
-- Chat (stream=false): FAIL (HTTP 429 no_provider_available, at capacity)
-- Streaming (stream=true): FAIL (HTTP 429 no_provider_available, at capacity)
-- Tool calling: FAIL (HTTP 429 no_provider_available, at capacity)
+- Chat (stream=false): FAIL on 2026-12-23 (HTTP 429 no_provider_available, at capacity)
+- Streaming (stream=true): FAIL on 2026-12-23 (HTTP 429 no_provider_available, at capacity)
+- Tool calling: PASS on 2026-12-24 (HTTP 200, 22s, returned tool_calls)
 
 Other models tested:
 - deepseek-v4.1-flash-1214-uncensored: FAIL (HTTP 403 routed_model_billing_unsupported)

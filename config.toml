@@ -6,9 +6,17 @@ default_cooldown_secs = 60
 name = "inferway"
 base_url = "https://api.inferway.ai/v1"
 key_file = "api-keys/inferway-key.txt"
-allow_multi_key = false
+allow_multi_key = true
+
+[[providers]]
+name = "malibu"
+base_url = "https://api.malibu.tech/v1"
+key_file = "api-keys/malibu-key.txt"
+allow_multi_key = true
+daily_token_limit = 1000000
 
 [models]
 "qwen4-uncensored" = [
   { provider = "inferway", model_id = "qwen/qwen4-35b-a3b-uncensored" },
+  { provider = "malibu", model_id = "glm-5.3-flash-uncensored" },
 ]

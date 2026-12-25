@@ -564,8 +564,7 @@ fn expire_windows(slot: &mut KeySlot, now: u64) -> bool {
     }
     if let Some(rate_reset) = slot.usage.rate_reset_unix {
         if now >= rate_reset {
-            slot.usage.rate_limit = None;
-            slot.usage.rate_remaining = None;
+            slot.usage.rate_remaining = slot.usage.rate_limit;
             slot.usage.rate_reset_unix = None;
             changed = true;
         }

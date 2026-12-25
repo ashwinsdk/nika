@@ -74,7 +74,11 @@ async fn refresh_upstream_quotas(state: Arc<AppState>) {
                 return;
             };
             let status = resp.status();
-            if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+            if status == StatusCode::NOT_FOUND
+                || status == StatusCode::METHOD_NOT_ALLOWED
+                || status == StatusCode::UNAUTHORIZED
+            {
+                st.clear_upstream_quota_error(p_idx, k_idx);
                 return;
             }
             if !status.is_success() {

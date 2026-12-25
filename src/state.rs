@@ -352,6 +352,19 @@ impl AppState {
         }
     }
 
+    pub fn clear_upstream_quota_error(&self, provider_idx: usize, key_idx: usize) {
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        if let Some(slot) = guard
+            .get_mut(provider_idx)
+            .and_then(|p| p.keys.get_mut(key_idx))
+        {
+            if slot.usage.quota_check_error.is_some() {
+                slot.usage.quota_check_error = None;
+                self.save_locked(&guard);
+            }
+        }
+    }
+
     pub fn record_rate_limit(
         &self,
         provider_idx: usize,

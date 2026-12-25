@@ -1,6 +1,7 @@
 use nika::config::Config;
 use nika::proxy::router;
 use nika::state::AppState;
+use nika::tui::render_status;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
@@ -65,77 +66,48 @@ async fn run_serve() {
     }
 }
 
-async fn run_status() {
+async fn run_status(args: &[String]) {
     let config = load_config_or_exit();
     let url = format!("http://{}/status", config.listen_addr);
-    let resp = match reqwest::get(&url).await {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("nika is not running at {} ({})", url, e);
-            std::process::exit(1);
-        }
-    };
-    let val: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("invalid status response: {}", e);
-            std::process::exit(1);
-        }
-    };
-    if let Some(providers) = val.get("providers").and_then(|v| v.as_array()) {
-        for p in providers {
-            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
-            let multi = p
-                .get("allow_multi_key")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            println!("{} (multi_key={}):", name, multi);
-            if let Some(keys) = p.get("keys").and_then(|v| v.as_array()) {
-                for k in keys {
-                    let id = k.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-                    let st = k.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-                    let reason = k.get("reason").and_then(|v| v.as_str());
-                    let reset = k.get("reset_at_unix").and_then(|v| v.as_u64());
-                    let reqs = k.get("requests").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let oks = k.get("successes").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let errs = k.get("errors").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let toks = k.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let quota = match (
-                        k.get("used_percent").and_then(|v| v.as_f64()),
-                        k.get("daily_quota_used").and_then(|v| v.as_u64()),
-                        k.get("daily_quota_limit").and_then(|v| v.as_u64()),
-                    ) {
-                        (Some(pct), Some(used), Some(limit)) => {
-                            format!("quota={:.1}% ({}/{})", pct, used, limit)
-                        }
-                        (Some(pct), _, _) => format!("quota={:.1}%", pct),
-                        _ => "quota=unknown".to_string(),
-                    };
-                    let rate = match (
-                        k.get("rate_limit").and_then(|v| v.as_u64()),
-                        k.get("rate_remaining").and_then(|v| v.as_u64()),
-                    ) {
-                        (Some(lim), Some(rem)) if lim > 0 => {
-                            let used = lim.saturating_sub(rem);
-                            let pct = (used as f64) * 100.0 / (lim as f64);
-                            format!(" | rate={}/{} ({:.1}%)", used, lim, pct)
-                        }
-                        _ => String::new(),
-                    };
-                    let usage = format!(
-                        "{}{} | reqs={} ok={} err={} tokens={}",
-                        quota, rate, reqs, oks, errs, toks
-                    );
-                    match (reason, reset) {
-                        (Some(r), Some(ts)) => {
-                            println!("  {} {} ({}, reset={}) | {}", id, st, r, ts, usage)
-                        }
-                        (Some(r), None) => println!("  {} {} ({}) | {}", id, st, r, usage),
-                        _ => println!("  {} {} | {}", id, st, usage),
-                    }
-                }
+    let watch = args.iter().any(|a| a == "-w" || a == "--watch");
+    let as_json = args.iter().any(|a| a == "--json");
+
+    loop {
+        let resp = match reqwest::get(&url).await {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("nika is not running at {} ({})", url, e);
+                std::process::exit(1);
             }
+        };
+        let val: serde_json::Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("invalid status response: {}", e);
+                std::process::exit(1);
+            }
+        };
+
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+            );
+        } else {
+            if watch {
+                print!("\x1b[2J\x1b[H");
+            }
+            print!("{}", render_status(&val, &config.listen_addr));
+            if watch {
+                println!("Refreshing every 2s (Ctrl+C to exit)");
+            }
+            let _ = io::stdout().flush();
         }
+
+        if !watch {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -283,7 +255,7 @@ async fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("serve") => run_serve().await,
-        Some("status") => run_status().await,
+        Some("status") => run_status(&args[1..]).await,
         Some("add-key") => run_add_key().await,
         _ => run_opencode(&args),
     }

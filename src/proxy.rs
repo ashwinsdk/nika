@@ -70,12 +70,23 @@ async fn refresh_upstream_quotas(state: Arc<AppState>) {
                 .send()
                 .await
             else {
+                st.record_upstream_quota_error(p_idx, k_idx, "usage check failed");
                 return;
             };
-            if !resp.status().is_success() {
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+                return;
+            }
+            if !status.is_success() {
+                st.record_upstream_quota_error(
+                    p_idx,
+                    k_idx,
+                    &format!("usage http {}", status.as_u16()),
+                );
                 return;
             }
             let Ok(val) = resp.json::<Value>().await else {
+                st.record_upstream_quota_error(p_idx, k_idx, "invalid usage json");
                 return;
             };
             if let Some(quota) = val.get("quota") {
@@ -96,6 +107,37 @@ async fn post_reload(State(state): State<Arc<AppState>>) -> Response {
     match state.reload_keys() {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+struct InFlightGuard {
+    state: Arc<AppState>,
+    p_idx: usize,
+    k_idx: usize,
+    active: bool,
+}
+
+impl InFlightGuard {
+    fn new(state: Arc<AppState>, p_idx: usize, k_idx: usize) -> Self {
+        state.record_attempt(p_idx, k_idx);
+        Self {
+            state,
+            p_idx,
+            k_idx,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.state.record_cancelled(self.p_idx, self.k_idx);
+        }
     }
 }
 
@@ -150,7 +192,7 @@ async fn chat_completions(
 
         for (k_idx, secret) in keys {
             any_tried = true;
-            state.record_attempt(p_idx, k_idx);
+            let mut guard = InFlightGuard::new(Arc::clone(&state), p_idx, k_idx);
             let resp = match state
                 .client
                 .post(&url)
@@ -161,6 +203,7 @@ async fn chat_completions(
             {
                 Ok(r) => r,
                 Err(_) => {
+                    guard.disarm();
                     state.record_error(p_idx, k_idx);
                     last_status = StatusCode::BAD_GATEWAY;
                     last_body =
@@ -170,13 +213,15 @@ async fn chat_completions(
             };
 
             let status = resp.status();
-            let (rl_limit, rl_remaining) = parse_rate_limit_headers(resp.headers());
-            state.record_rate_limit(p_idx, k_idx, rl_limit, rl_remaining);
+            let (rl_limit, rl_remaining, rl_reset) = parse_rate_limit_headers(resp.headers());
+            state.record_rate_limit(p_idx, k_idx, rl_limit, rl_remaining, rl_reset);
 
             if status.is_success() {
+                guard.disarm();
                 return forward_success(Arc::clone(&state), p_idx, k_idx, resp, is_stream).await;
             }
 
+            guard.disarm();
             state.record_error(p_idx, k_idx);
 
             let headers = resp.headers().clone();
@@ -378,7 +423,7 @@ fn clamp_tool_calls(payload: &mut Value, max_calls: usize) {
     }
 }
 
-fn parse_rate_limit_headers(headers: &HeaderMap) -> (Option<u64>, Option<u64>) {
+fn parse_rate_limit_headers(headers: &HeaderMap) -> (Option<u64>, Option<u64>, Option<u64>) {
     let limit = headers
         .get("x-ratelimit-limit")
         .and_then(|v| v.to_str().ok())
@@ -387,7 +432,11 @@ fn parse_rate_limit_headers(headers: &HeaderMap) -> (Option<u64>, Option<u64>) {
         .get("x-ratelimit-remaining")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
-    (limit, remaining)
+    let reset = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    (limit, remaining, reset)
 }
 
 fn parse_reset_unix(headers: &HeaderMap, default_cooldown_secs: u64) -> u64 {

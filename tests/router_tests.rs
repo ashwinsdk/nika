@@ -2,7 +2,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use nika::config::{Config, ModelTarget, ProviderConfig};
 use nika::proxy::router;
@@ -784,4 +784,214 @@ async fn persists_usage_and_status_across_restarts() {
     assert_eq!(st["providers"][0]["keys"][1]["total_tokens"], 30);
 
     let _ = fs::remove_file(state_path);
+}
+
+#[tokio::test]
+async fn expired_pause_and_rate_window_clear_stale_rate_limits() {
+    let state = Arc::new(FakeState::default());
+    let st_clone = state.clone();
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap, Json(payload): Json<Value>| {
+                let s = st_clone.clone();
+                async move {
+                    let _ = (headers, payload);
+                    let calls = {
+                        let mut c = s.calls.lock().unwrap();
+                        c.push(("k1".into(), "m".into()));
+                        c.len()
+                    };
+                    if calls == 1 {
+                        Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header("retry-after", "1")
+                            .header("x-ratelimit-limit", "1500000")
+                            .header("x-ratelimit-remaining", "0")
+                            .body(Body::from(r#"{"error":"daily quota"}"#))
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Body::from(r#"{"id":"ok","choices":[{"message":{"role":"assistant","content":"hi"}}]}"#))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let u1 = format!("http://{}/v1", addr);
+
+    let kf = temp_key_file(&["k1"]);
+    let state_path = kf.with_extension("exp.state.json");
+    let mut models = BTreeMap::new();
+    models.insert(
+        "m".to_string(),
+        vec![ModelTarget {
+            provider: "p1".to_string(),
+            model_id: "up-m".to_string(),
+        }],
+    );
+    let cfg = Config {
+        listen_addr: "127.0.0.1:0".to_string(),
+        timeout_secs: 5,
+        default_cooldown_secs: 30,
+        state_file: Some(state_path.to_string_lossy().to_string()),
+        providers: vec![ProviderConfig {
+            name: "p1".to_string(),
+            base_url: u1,
+            key_file: kf.to_string_lossy().to_string(),
+            allow_multi_key: true,
+            daily_token_limit: None,
+        }],
+        models,
+    };
+    let nika_url = spawn_nika(cfg).await;
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", nika_url))
+        .json(&json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let st: Value = reqwest::get(format!("{}/status", nika_url))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["providers"][0]["keys"][0]["status"], "current-active");
+    assert!(st["providers"][0]["keys"][0].get("rate_limit").is_none());
+    assert!(st["providers"][0]["keys"][0]
+        .get("rate_remaining")
+        .is_none());
+    let _ = fs::remove_file(state_path);
+}
+
+#[tokio::test]
+async fn cancelled_client_request_updates_errors_and_in_flight() {
+    let (u1, f1) = spawn_fake().await;
+    f1.rules.lock().unwrap().insert(
+        "Bearer k1".to_string(),
+        vec![FakeRule {
+            status: StatusCode::OK,
+            body: "{}".to_string(),
+            retry_after: None,
+            delay_ms: 2000,
+            stream_chunks: vec![],
+        }],
+    );
+    let kf = temp_key_file(&["k1"]);
+    let mut models = BTreeMap::new();
+    models.insert(
+        "m".to_string(),
+        vec![ModelTarget {
+            provider: "p1".to_string(),
+            model_id: "up-m".to_string(),
+        }],
+    );
+    let cfg = Config {
+        listen_addr: "127.0.0.1:0".to_string(),
+        timeout_secs: 5,
+        default_cooldown_secs: 30,
+        state_file: None,
+        providers: vec![ProviderConfig {
+            name: "p1".to_string(),
+            base_url: u1,
+            key_file: kf.to_string_lossy().to_string(),
+            allow_multi_key: true,
+            daily_token_limit: None,
+        }],
+        models,
+    };
+    let nika_url = spawn_nika(cfg).await;
+    let _ = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(100))
+        .build()
+        .unwrap()
+        .post(format!("{}/v1/chat/completions", nika_url))
+        .json(&json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let st: Value = reqwest::get(format!("{}/status", nika_url))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let k = &st["providers"][0]["keys"][0];
+    assert_eq!(k["requests"], 1);
+    assert_eq!(k["successes"], 0);
+    assert_eq!(k["errors"], 1);
+    assert_eq!(k["in_flight"], 0);
+}
+
+#[tokio::test]
+async fn status_reports_live_quota_and_quota_check_errors() {
+    let app_ok = Router::new().route(
+        "/v1/usage",
+        get(|| async {
+            Json(json!({"quota": {"daily_tokens_used": 181, "daily_tokens_limit": 1000000}}))
+        }),
+    );
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l1, app_ok).await.unwrap() });
+
+    let app_err = Router::new().route(
+        "/v1/usage",
+        get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+    );
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a2 = l2.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l2, app_err).await.unwrap() });
+
+    let kf1 = temp_key_file(&["k1"]);
+    let kf2 = temp_key_file(&["k2"]);
+    let cfg = Config {
+        listen_addr: "127.0.0.1:0".to_string(),
+        timeout_secs: 5,
+        default_cooldown_secs: 30,
+        state_file: None,
+        providers: vec![
+            ProviderConfig {
+                name: "p-ok".to_string(),
+                base_url: format!("http://{}/v1", a1),
+                key_file: kf1.to_string_lossy().to_string(),
+                allow_multi_key: true,
+                daily_token_limit: Some(1_000_000),
+            },
+            ProviderConfig {
+                name: "p-err".to_string(),
+                base_url: format!("http://{}/v1", a2),
+                key_file: kf2.to_string_lossy().to_string(),
+                allow_multi_key: true,
+                daily_token_limit: None,
+            },
+        ],
+        models: BTreeMap::new(),
+    };
+    let nika_url = spawn_nika(cfg).await;
+    let st: Value = reqwest::get(format!("{}/status", nika_url))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["providers"][0]["keys"][0]["daily_quota_used"], 181);
+    assert!(st["providers"][0]["keys"][0]
+        .get("quota_check_error")
+        .is_none());
+    assert_eq!(
+        st["providers"][1]["keys"][0]["quota_check_error"],
+        "usage http 500"
+    );
 }

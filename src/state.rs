@@ -24,9 +24,15 @@ pub struct KeyUsage {
     pub rate_limit: Option<u64>,
     pub rate_remaining: Option<u64>,
     #[serde(default)]
+    pub rate_reset_unix: Option<u64>,
+    #[serde(default)]
     pub daily_quota_limit: Option<u64>,
     #[serde(default)]
     pub daily_quota_used: Option<u64>,
+    #[serde(default)]
+    pub quota_checked_at: Option<u64>,
+    #[serde(default)]
+    pub quota_check_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +61,7 @@ pub struct KeySlot {
     pub secret: String,
     pub status: KeyStatus,
     pub usage: KeyUsage,
+    pub in_flight: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -96,12 +103,19 @@ pub struct KeyStatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_remaining: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_reset_unix: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub daily_quota_limit: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daily_quota_used: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_checked_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_check_error: Option<String>,
     pub requests: u64,
     pub successes: u64,
     pub errors: u64,
+    pub in_flight: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
@@ -133,21 +147,19 @@ impl AppState {
                 .enumerate()
                 .map(|(idx, secret)| {
                     let fp = key_fingerprint(&secret);
-                    let (mut status, usage) = saved_map
+                    let (status, usage) = saved_map
                         .and_then(|m| m.get(&fp))
                         .map(|pk| (pk.status.clone(), pk.usage.clone()))
                         .unwrap_or_else(|| (KeyStatus::Active, KeyUsage::default()));
-                    if let KeyStatus::Paused { reset_at_unix, .. } = status {
-                        if now >= reset_at_unix {
-                            status = KeyStatus::Active;
-                        }
-                    }
-                    KeySlot {
+                    let mut slot = KeySlot {
                         id: format!("key-{}", idx + 1),
                         secret,
                         status,
                         usage,
-                    }
+                        in_flight: 0,
+                    };
+                    expire_windows(&mut slot, now);
+                    slot
                 })
                 .collect();
             providers.push(ProviderState {
@@ -188,15 +200,17 @@ impl AppState {
         };
 
         let mut out = Vec::new();
+        let mut changed = false;
         for (idx, slot) in provider.keys.iter_mut().take(limit).enumerate() {
-            if let KeyStatus::Paused { reset_at_unix, .. } = slot.status {
-                if now >= reset_at_unix {
-                    slot.status = KeyStatus::Active;
-                }
+            if expire_windows(slot, now) {
+                changed = true;
             }
             if slot.status == KeyStatus::Active {
                 out.push((idx, slot.secret.clone()));
             }
+        }
+        if changed {
+            self.save_locked(&guard);
         }
         out
     }
@@ -208,6 +222,7 @@ impl AppState {
             .and_then(|p| p.keys.get_mut(key_idx))
         {
             slot.usage.requests += 1;
+            slot.in_flight += 1;
         }
     }
 
@@ -257,6 +272,7 @@ impl AppState {
             .get_mut(provider_idx)
             .and_then(|p| p.keys.get_mut(key_idx))
         {
+            slot.in_flight = slot.in_flight.saturating_sub(1);
             slot.usage.successes += 1;
             slot.usage.prompt_tokens += prompt_tokens;
             slot.usage.completion_tokens += completion_tokens;
@@ -294,9 +310,14 @@ impl AppState {
             .get_mut(provider_idx)
             .and_then(|p| p.keys.get_mut(key_idx))
         {
+            slot.in_flight = slot.in_flight.saturating_sub(1);
             slot.usage.errors += 1;
             self.save_locked(&guard);
         }
+    }
+
+    pub fn record_cancelled(&self, provider_idx: usize, key_idx: usize) {
+        self.record_error(provider_idx, key_idx);
     }
 
     pub fn record_upstream_quota(
@@ -306,6 +327,7 @@ impl AppState {
         used: u64,
         limit: u64,
     ) {
+        let now = now_unix();
         let mut guard = self.providers.write().expect("state lock poisoned");
         if let Some(slot) = guard
             .get_mut(provider_idx)
@@ -313,6 +335,19 @@ impl AppState {
         {
             slot.usage.daily_quota_used = Some(used);
             slot.usage.daily_quota_limit = Some(limit);
+            slot.usage.quota_checked_at = Some(now);
+            slot.usage.quota_check_error = None;
+            self.save_locked(&guard);
+        }
+    }
+
+    pub fn record_upstream_quota_error(&self, provider_idx: usize, key_idx: usize, err: &str) {
+        let mut guard = self.providers.write().expect("state lock poisoned");
+        if let Some(slot) = guard
+            .get_mut(provider_idx)
+            .and_then(|p| p.keys.get_mut(key_idx))
+        {
+            slot.usage.quota_check_error = Some(err.to_string());
             self.save_locked(&guard);
         }
     }
@@ -323,8 +358,9 @@ impl AppState {
         key_idx: usize,
         limit: Option<u64>,
         remaining: Option<u64>,
+        reset_unix: Option<u64>,
     ) {
-        if limit.is_none() && remaining.is_none() {
+        if limit.is_none() && remaining.is_none() && reset_unix.is_none() {
             return;
         }
         let mut guard = self.providers.write().expect("state lock poisoned");
@@ -337,6 +373,9 @@ impl AppState {
             }
             if remaining.is_some() {
                 slot.usage.rate_remaining = remaining;
+            }
+            if reset_unix.is_some() {
+                slot.usage.rate_reset_unix = reset_unix;
             }
             self.save_locked(&guard);
         }
@@ -357,6 +396,7 @@ impl AppState {
                             secret,
                             status: prev.status.clone(),
                             usage: prev.usage.clone(),
+                            in_flight: prev.in_flight,
                         }
                     } else {
                         KeySlot {
@@ -364,6 +404,7 @@ impl AppState {
                             secret,
                             status: KeyStatus::Active,
                             usage: KeyUsage::default(),
+                            in_flight: 0,
                         }
                     }
                 })
@@ -425,6 +466,7 @@ impl AppState {
         let now = now_unix();
         let mut guard = self.providers.write().expect("state lock poisoned");
         let mut seen_current_active = false;
+        let mut changed = false;
         let providers = guard
             .iter_mut()
             .map(|p| {
@@ -433,10 +475,8 @@ impl AppState {
                     .keys
                     .iter_mut()
                     .map(|k| {
-                        if let KeyStatus::Paused { reset_at_unix, .. } = k.status {
-                            if now >= reset_at_unix {
-                                k.status = KeyStatus::Active;
-                            }
+                        if expire_windows(k, now) {
+                            changed = true;
                         }
                         let used_percent = compute_used_percent(&k.status, &k.usage, daily_limit);
                         let (status, reset_at_unix, reason) = match &k.status {
@@ -469,11 +509,15 @@ impl AppState {
                             used_percent,
                             rate_limit: k.usage.rate_limit,
                             rate_remaining: k.usage.rate_remaining,
+                            rate_reset_unix: k.usage.rate_reset_unix,
                             daily_quota_limit: k.usage.daily_quota_limit,
                             daily_quota_used: k.usage.daily_quota_used,
+                            quota_checked_at: k.usage.quota_checked_at,
+                            quota_check_error: k.usage.quota_check_error.clone(),
                             requests: k.usage.requests,
                             successes: k.usage.successes,
                             errors: k.usage.errors,
+                            in_flight: k.in_flight,
                             prompt_tokens: k.usage.prompt_tokens,
                             completion_tokens: k.usage.completion_tokens,
                             total_tokens: k.usage.total_tokens,
@@ -487,8 +531,33 @@ impl AppState {
                 }
             })
             .collect();
+        if changed {
+            self.save_locked(&guard);
+        }
         StatusResponse { providers }
     }
+}
+
+fn expire_windows(slot: &mut KeySlot, now: u64) -> bool {
+    let mut changed = false;
+    if let KeyStatus::Paused { reset_at_unix, .. } = slot.status {
+        if now >= reset_at_unix {
+            slot.status = KeyStatus::Active;
+            slot.usage.rate_limit = None;
+            slot.usage.rate_remaining = None;
+            slot.usage.rate_reset_unix = None;
+            changed = true;
+        }
+    }
+    if let Some(rate_reset) = slot.usage.rate_reset_unix {
+        if now >= rate_reset {
+            slot.usage.rate_limit = None;
+            slot.usage.rate_remaining = None;
+            slot.usage.rate_reset_unix = None;
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn compute_used_percent(
